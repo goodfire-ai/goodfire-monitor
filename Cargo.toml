@@ -1,0 +1,23 @@
+[package]
+name = "goodfire-monitor"
+version = "0.10.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Runtime-free client state machine for the model monitoring protocol"
+repository = "https://github.com/goodfire-ai/goodfire-monitor"
+readme = "README.md"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: thresholds and monitor values parse to the nearest double
+# (the default parser can be one ulp off on 17-digit inputs).
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+thiserror = "2"
+# rules files (`rules` module) are toml.
+toml = "1"
+tracing = "0.1"
+http = "1"
+
+[dev-dependencies]
+futures-executor = "0.3"
