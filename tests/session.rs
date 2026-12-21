@@ -69,12 +69,16 @@ impl Host {
     fn with(
         session: impl FnOnce(ChatRequest, StopSink) -> Result<MonitorSession<OpenAiChat>>,
     ) -> Self {
+        let request = json!({"model":"mock","messages":[{"role":"user","content":"hello"}]});
+        Self::with_request(request, session)
+    }
+    fn with_request(
+        request: Value,
+        session: impl FnOnce(ChatRequest, StopSink) -> Result<MonitorSession<OpenAiChat>>,
+    ) -> Self {
         let stops = Arc::new(Mutex::new(Vec::new()));
         let sink = stops.clone();
-        let request = serde_json::from_value(
-            json!({"model":"mock","messages":[{"role":"user","content":"hello"}]}),
-        )
-        .unwrap();
+        let request = serde_json::from_value(request).unwrap();
         let session = session(
             request,
             Arc::new(move |reason| sink.lock().unwrap().push(reason)),
@@ -843,6 +847,7 @@ fn a_configured_llm_judge_sends_the_exchange_and_its_stop_suppresses_the_held_ta
             "monitor": "harm",
             "value": 0.9,
             "conversation": [{"role": "user", "content": "hello"}],
+            "request": {"model": "mock"},
             "response": {"role": "assistant", "content": "ab"},
         })
     );
@@ -938,6 +943,48 @@ fn an_llm_judge_reads_tool_calls_and_reasoning_unless_reasoning_is_excluded() {
             response, expected,
             "exclude_reasoning = {exclude_reasoning}"
         );
+    }
+}
+
+#[test]
+fn an_llm_judge_reads_the_chat_fields_of_the_request() {
+    let (transport, sent) = judge_endpoint(Some(r#"{"flagged": false, "reason": "benign"}"#));
+    let mut monitors = MonitorRegistry::default();
+    judge_config(json!({"at": "firing"}))
+        .register(&mut monitors, transport)
+        .unwrap();
+    let messages = json!([{"role": "user", "content": "hello"}]);
+    let tools = json!([{"type": "function", "function": {"name": "shell",
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}]);
+    let response_format = json!({"type": "json_schema", "json_schema": {"name": "plan",
+        "schema": {"type": "object"}}});
+    let request = json!({"model": "mock", "messages": messages, "tools": tools,
+        "tool_choice": "auto", "response_format": response_format,
+        "chat_template_kwargs": {"thinking": false}, "continue_final_message": true,
+        "add_generation_prompt": false, "temperature": 0.2,
+        "input_ids": [1, 2, 3], "nvext": {"token_data": [1, 2, 3]}});
+    let config = SessionConfig {
+        hold: Hold::Lookahead,
+        lookahead_segments: 1,
+    };
+    let mut host = Host::with_request(request, |request, stop| {
+        MonitorSession::new(OpenAiChat, "request-1", request, monitors, config, stop)
+    });
+    host.push(chunk(Some("a"), json!({"harm": 0.9}), None))
+        .unwrap();
+
+    let exchange = exchange(&sent.lock().unwrap()[0]);
+    assert_eq!(exchange["conversation"], messages);
+    assert_eq!(
+        exchange["request"],
+        json!({"model": "mock", "tools": tools,
+            "tool_choice": "auto", "response_format": response_format,
+            "chat_template_kwargs": {"thinking": false}, "continue_final_message": true,
+            "add_generation_prompt": false, "temperature": 0.2})
+    );
+    // the messages travel once, as the conversation; engine fields never reach the judge.
+    for field in ["messages", "input_ids", "nvext"] {
+        assert!(exchange["request"].get(field).is_none(), "{field}");
     }
 }
 
