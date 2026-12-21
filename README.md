@@ -66,6 +66,26 @@ judge = { system_prompt_file = "prompts/example_b.md" }
 - Without `judge`, the probe fires the rule directly. With `judge`, the probe arms the
   judge and the rule fires only when the judge returns `{"flagged": true, "reason": "..."}`.
 - Probe false positives cleared by a judge emit no decision.
+- The judge's user message is a JSON object `{"monitor", "value", "conversation",
+  "request", "response"}`. `conversation` holds the request's messages. `request` holds
+  the other fields of `chat::CHAT_FIELDS` the caller set (the OpenAI chat fields, such as
+  tools and `response_format`, and the stack's extensions, such as
+  `chat_template_kwargs`). Any other field, such as caller token ids, is not shown.
+
+## Accepted Requests
+
+`chat::validate_request` (and so `chat::upstream_body`) refuses a chat request that
+carries a field outside `chat::CHAT_FIELDS`: the OpenAI chat schema plus
+`requested_monitors`, `return_token_ids`, `thinking`, `chat_template_kwargs`,
+`continue_final_message`, `add_generation_prompt`, `top_k`, `min_p`, `min_tokens` and
+`repetition_penalty`. Caller token ids (`input_ids`, `prompt_token_ids`,
+`kv_transfer_params`, `nvext`) and engine controls (`lora_path`, `steering`,
+`chat_template` and others) are refused, so the monitors see every prompt the engine
+runs. `chat_template_kwargs` may set only the thinking controls in
+`chat::CHAT_TEMPLATE_KWARGS`. `add_generation_prompt: false` and
+`continue_final_message: true` are refused: the reply could land outside the assistant
+message, where span monitors never score it. A null field passes. Hosts answer a refusal
+with 400.
 
 ## Client-Facing Output
 

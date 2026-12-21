@@ -311,6 +311,11 @@ impl JudgeConfig {
 pub trait Conversation: StreamAdapter {
     /// the messages of the conversation `request` carries.
     fn messages(request: &Self::Request) -> &[Value];
+    /// the fields of `request` the caller set that the binding knows as chat fields,
+    /// as json, without its messages. a binding that cannot say more gives none.
+    fn request(_request: &Self::Request) -> Value {
+        json!({})
+    }
     /// `response` as the assistant message that continues the conversation: its text,
     /// its tool calls, and its reasoning when `reasoning` is set.
     fn response_message(response: &Response<Self::Chunk>, reasoning: bool) -> Result<Value>;
@@ -339,6 +344,8 @@ where
 ///
 /// - `monitor` and `value`: the firing that armed the judge;
 /// - `conversation`: the request's messages;
+/// - `request`: the caller's other [`CHAT_FIELDS`](crate::chat::CHAT_FIELDS), such as
+///   tools and `response_format`, without the messages or any engine field;
 /// - `response`: the response so far as the assistant message that continues them,
 ///   with its tool calls and, unless the config excludes it, its reasoning.
 pub struct LLMJudge<T> {
@@ -472,6 +479,7 @@ where
                 "monitor": event.monitor,
                 "value": event.value,
                 "conversation": A::messages(&ctx.request),
+                "request": A::request(&ctx.request),
                 "response": response,
             })
         });

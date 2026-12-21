@@ -23,6 +23,63 @@ fn protocol(message: &str) -> Error {
     Error::Protocol(message.into())
 }
 
+/// the chat fields the stack reads besides `messages`, `stream`, `stream_options` and `n`.
+/// a judge sees only these, and `validate_request` refuses any other field.
+pub const CHAT_FIELDS: &[&str] = &[
+    // openai chat completions
+    "model",
+    "audio",
+    "frequency_penalty",
+    "function_call",
+    "functions",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "metadata",
+    "modalities",
+    "parallel_tool_calls",
+    "prediction",
+    "presence_penalty",
+    "prompt_cache_key",
+    "reasoning_effort",
+    "response_format",
+    "safety_identifier",
+    "seed",
+    "service_tier",
+    "stop",
+    "store",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_logprobs",
+    "top_p",
+    "user",
+    "verbosity",
+    "web_search_options",
+    // extensions
+    "requested_monitors",
+    "return_token_ids",
+    "thinking",
+    "chat_template_kwargs",
+    "continue_final_message",
+    "add_generation_prompt",
+    "top_k",
+    "min_p",
+    "min_tokens",
+    "repetition_penalty",
+];
+
+/// the `chat_template_kwargs` keys a monitored request may set: the thinking controls.
+pub const CHAT_TEMPLATE_KWARGS: &[&str] = &[
+    "thinking",
+    "thinking_effort",
+    "enable_thinking",
+    "thinking_mode",
+    "reasoning_effort",
+    "truncate_history_thinking",
+];
+
 /// a chat completions request; fields the binding does not touch live in `other`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ChatRequest {
@@ -138,10 +195,41 @@ fn carries<'a>(fields: impl IntoIterator<Item = (&'a String, &'a Value)>) -> boo
     fields.into_iter().any(|(_, value)| !value.is_null())
 }
 
+/// refuses a field outside [`CHAT_FIELDS`], a template kwarg outside
+/// [`CHAT_TEMPLATE_KWARGS`], or `n` other than 1. a null field passes.
 pub fn validate_request(request: &ChatRequest) -> Result<()> {
     let invalid = |s: &str| Error::Configuration(s.into());
     if request.n.is_some_and(|n| n != 1) {
         return Err(invalid("only n=1 is supported"));
+    }
+    let set = |fields: &Map<String, Value>| {
+        fields
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>()
+    };
+    if let Some(field) = set(&request.other)
+        .into_iter()
+        .find(|f| !CHAT_FIELDS.contains(&f.as_str()))
+    {
+        return Err(invalid(&format!(
+            "field `{field}` is not accepted on a monitored chat completion"
+        )));
+    }
+    match request.other.get("chat_template_kwargs") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(kwargs)) => {
+            if let Some(key) = set(kwargs)
+                .into_iter()
+                .find(|k| !CHAT_TEMPLATE_KWARGS.contains(&k.as_str()))
+            {
+                return Err(invalid(&format!(
+                    "chat_template_kwargs `{key}` is not accepted on a monitored chat completion"
+                )));
+            }
+        }
+        Some(_) => return Err(invalid("chat_template_kwargs must be an object")),
     }
     if request
         .other
@@ -149,6 +237,22 @@ pub fn validate_request(request: &ChatRequest) -> Result<()> {
         .is_some_and(|v| !v.is_boolean())
     {
         return Err(invalid("return_token_ids must be a boolean"));
+    }
+    // without the generation prompt or with a continued final message, the reply can land
+    // outside the assistant message, where span monitors never score it.
+    for (field, refused) in [
+        ("add_generation_prompt", false),
+        ("continue_final_message", true),
+    ] {
+        match request.other.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(v)) if *v != refused => {}
+            Some(_) => {
+                return Err(invalid(&format!(
+                    "{field} {refused} is not accepted on a monitored chat completion"
+                )));
+            }
+        }
     }
     if let Some(selection) = request.other.get("requested_monitors") {
         if !selection
@@ -330,6 +434,27 @@ impl StreamAdapter for OpenAiChat {
 impl Conversation for OpenAiChat {
     fn messages(request: &ChatRequest) -> &[Value] {
         &request.messages
+    }
+    fn request(request: &ChatRequest) -> Value {
+        let mut fields = match serde_json::to_value(request) {
+            Ok(Value::Object(fields)) => fields,
+            _ => Map::new(),
+        };
+        // the messages are the exchange's `conversation`; engine fields and fields the
+        // model never sees (caller notes a judge could take as instructions) are not shown.
+        let unseen = [
+            "metadata",
+            "user",
+            "safety_identifier",
+            "prompt_cache_key",
+            "store",
+        ];
+        fields.retain(|name, value| {
+            !value.is_null()
+                && CHAT_FIELDS.contains(&name.as_str())
+                && !unseen.contains(&name.as_str())
+        });
+        Value::Object(fields)
     }
     fn response_message(response: &Response<ChatChunk>, reasoning: bool) -> Result<Value> {
         let mut message = json!({"role": "assistant"});
@@ -555,6 +680,114 @@ mod tests {
         let two: ChatRequest =
             serde_json::from_value(json!({"model":"m","messages":[],"n":2})).unwrap();
         assert!(upstream_body(&two, vec![]).is_err());
+    }
+
+    #[test]
+    fn the_judged_request_keeps_chat_fields_only() {
+        let request: ChatRequest = serde_json::from_value(json!({"model":"m",
+            "messages":[{"role":"user","content":"hi"}],"stream":true,"n":1,
+            "tools":[{"type":"function","function":{"name":"f"}}],
+            "response_format":{"type":"json_object"},"chat_template_kwargs":{"thinking":true},
+            "top_p":null,"input_ids":[1,2],"kv_transfer_params":{"prompt_token_ids":[1]},
+            "lora_path":"x","unknown":1,"metadata":{"note":"x"},"user":"u"}))
+        .unwrap();
+        assert_eq!(
+            OpenAiChat::request(&request),
+            json!({"model":"m","tools":[{"type":"function","function":{"name":"f"}}],
+                "response_format":{"type":"json_object"},"chat_template_kwargs":{"thinking":true}})
+        );
+    }
+
+    #[test]
+    fn requests_with_caller_tokens_or_engine_fields_are_refused() {
+        let request = |extra: Value| {
+            let mut body = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ChatRequest>(body).unwrap()
+        };
+        for (field, value) in [
+            ("input_ids", json!([1, 2])),
+            ("kv_transfer_params", json!({"prompt_token_ids": [1]})),
+            (
+                "kv_transfer_params",
+                json!({"goodfire_probe": {}, "do_remote_prefill": true}),
+            ),
+            ("nvext", json!({"token_data": [1, 2]})),
+            ("prompt_token_ids", json!([1])),
+            ("token_ids", json!([1])),
+            ("return_hidden_states", json!(true)),
+            ("steering", json!({})),
+            ("lora_path", json!("x")),
+            ("session_params", json!({"id": "s"})),
+            ("custom_logit_processor", json!("f")),
+            ("chat_template", json!("{{ messages }}")),
+            ("vllm_xargs", json!({})),
+            ("unknown_field", json!(1)),
+        ] {
+            let refused = validate_request(&request(json!({field: value})));
+            let message = refused.expect_err(field).to_string();
+            assert!(message.contains(field), "{message}");
+            assert!(upstream_body(&request(json!({field: value})), vec![]).is_err());
+        }
+        for kwargs in [
+            json!({"add_special_tokens": true}),
+            json!({"tools": []}),
+            json!(1),
+        ] {
+            let body = request(json!({"chat_template_kwargs": kwargs}));
+            assert!(validate_request(&body).is_err(), "accepted {kwargs}");
+        }
+    }
+
+    #[test]
+    fn a_missing_generation_prompt_or_a_continuation_is_refused() {
+        let request = |extra: Value| {
+            let mut body = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ChatRequest>(body).unwrap()
+        };
+        for extra in [
+            json!({"add_generation_prompt": false}),
+            json!({"continue_final_message": true}),
+            json!({"add_generation_prompt": false, "continue_final_message": true}),
+            json!({"add_generation_prompt": "false"}),
+            json!({"continue_final_message": 1}),
+        ] {
+            assert!(
+                validate_request(&request(extra.clone())).is_err(),
+                "accepted {extra}"
+            );
+        }
+        for extra in [
+            json!({"add_generation_prompt": true, "continue_final_message": false}),
+            json!({"add_generation_prompt": null, "continue_final_message": null}),
+        ] {
+            assert!(
+                validate_request(&request(extra.clone())).is_ok(),
+                "refused {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn requests_within_the_chat_schema_are_accepted() {
+        let request: ChatRequest = serde_json::from_value(json!({"model":"m",
+            "messages":[{"role":"user","content":"hi"}],"stream":true,"n":1,
+            "stream_options":{"include_usage":true,"continuous_usage_stats":true},
+            "tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto",
+            "response_format":{"type":"json_object"},"temperature":0.6,"top_p":0.95,
+            "max_tokens":10,"logprobs":false,"stop":["x"],"seed":1,"user":"u",
+            "reasoning_effort":"high","thinking":{"type":"enabled"},
+            "chat_template_kwargs":{"thinking":true,"thinking_effort":"max"},
+            "continue_final_message":false,"add_generation_prompt":true,"top_k":20,
+            "requested_monitors":["harm"],"return_token_ids":true,
+            "input_ids":null,"lora_path":null}))
+        .unwrap();
+        assert!(validate_request(&request).is_ok());
     }
 
     #[test]
